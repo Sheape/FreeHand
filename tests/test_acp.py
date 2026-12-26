@@ -332,6 +332,57 @@ def test_cancel_model_wait_and_stream_then_continue(peers, tmp_path, monkeypatch
         srv.close()
 
 
+def test_reasoning_summaries_are_separate_paragraphs_live_and_after_reload(peers, tmp_path, monkeypatch):
+    def streaming(resp):
+        yield {"type": "response.created", "response": {"id": resp["id"], "status": "in_progress", "output": []}}
+        for i, item in enumerate(resp["output"]):
+            for part in item.get("summary", []):
+                yield {"type": "response.reasoning_summary_part.added", "output_index": i}
+                for delta in (part["text"][:5], part["text"][5:]):
+                    yield {"type": "response.reasoning_summary_text.delta", "output_index": i, "delta": delta}
+                yield {"type": "response.reasoning_summary_part.done", "output_index": i}
+            for part in item.get("content", []):
+                yield {"type": "response.output_text.delta", "output_index": i, "delta": part["text"]}
+            yield {"type": "response.output_item.done", "output_index": i, "item": item}
+        yield {"type": "response.completed", "response": {**resp, "output": []}}
+
+    def think(n, *titles):
+        return {"type": "reasoning", "id": f"rs_{n}", "summary": [{"type": "summary_text", "text": t} for t in titles]}
+
+    monkeypatch.setattr("fakes.stream_events", streaming)
+    srv = FakeResponses([[think(1, "**One**", "**Two**"), think(2, "**Three**"), say("First."), think(3, "**Four**"),
+                          say("Second.")]])
+    configure(srv)
+
+    def said(peer):
+        """Consecutive chunks of one kind, joined as a client shows them."""
+        runs = []
+        for msg in peer.seen:
+            update = msg.get("params", {}).get("update", {})
+            kind = {"agent_thought_chunk": "thought", "agent_message_chunk": "text"}.get(update.get("sessionUpdate"))
+            if kind and runs and runs[-1][0] == kind:
+                runs[-1][1] += update["content"]["text"]
+            elif kind:
+                runs.append([kind, update["content"]["text"]])
+        return runs
+
+    try:
+        peer = peers()
+        peer.initialize()
+        sid = peer.new(tmp_path)
+        assert peer.response(peer.prompt(sid, "think"))["result"] == {"stopReason": "end_turn"}
+        assert said(peer) == [["thought", "**One**\n\n**Two**\n\n**Three**"], ["text", "First."],
+                              ["thought", "**Four**"], ["text", "Second."]]
+        peer.close()
+        resumed = peers()
+        resumed.initialize()
+        resumed.request("session/load", {"sessionId": sid, "cwd": str(tmp_path), "mcpServers": []})
+        thoughts = [text for kind, text in said(resumed) if kind == "thought"]
+        assert thoughts == ["**One**\n\n**Two**\n\n**Three**\n\n**Four**"]
+    finally:
+        srv.close()
+
+
 def test_eof_during_a_command_stops_it(peers, tmp_path):
     srv = FakeResponses([[call("bash", 1, command="sleep 20; touch should-not-exist")]])
     configure(srv)

@@ -95,6 +95,7 @@ class Conversation:
         self.not_sent = False               # the turn ended before the prompt was recorded
         self.tool: str | None = None
         self.output = ""
+        self.thought: str | None = None     # "open" while a thought is the last thing sent, "ended" once it is whole
         self.finished: threading.Thread | None = None
         ctl.listeners.append(self.event)
 
@@ -104,11 +105,20 @@ class Conversation:
 
     def text(self, kind: str, text: str) -> None:
         if text:
+            thinking = kind == "agent_thought_chunk"
+            if thinking and self.thought == "ended":
+                text = "\n\n" + text             # clients join consecutive chunks; each summary is its own paragraph
+            self.thought = "open" if thinking else None
             self.update(sessionUpdate=kind, content={"type": "text", "text": text})
+
+    def end_thought(self) -> None:
+        if self.thought:
+            self.thought = "ended"
 
     def start_tool(self, event: dict[str, Any]) -> None:
         self.tool = uuid.uuid4().hex
         self.output = ""
+        self.thought = None
         args = event.get("args") or {}
         name = event.get("name", "tool")
         self.update(sessionUpdate="tool_call", toolCallId=self.tool, title=str(args.get("description") or name),
@@ -126,6 +136,8 @@ class Conversation:
             kind = event["type"]
             if kind in ("text", "reasoning"):
                 self.text("agent_message_chunk" if kind == "text" else "agent_thought_chunk", event.get("delta", ""))
+            elif kind == "block_end":
+                self.end_thought()
             elif kind in ("retry", "transport_fallback"):
                 # ACP chunks cannot be retracted; separate a restarted response from its partial predecessor.
                 self.text("agent_message_chunk", "\n\n[Retrying the model request; partial output may repeat.]\n\n")
@@ -152,6 +164,7 @@ class Conversation:
             if session.credentials_problem(self.ctl.agent.cfg):
                 raise RpcError(-32000, "Authentication required. Run `freehand login` in a terminal first.")
             self.active, self.cancelled, self.status, self.not_sent = True, False, "error", False
+            self.thought = None
         try:
             self.ctl.send(text, images)
         except Exception:
@@ -206,6 +219,7 @@ class Conversation:
             if kind in ("user", "assistant", "thought"):
                 self.text({"user": "user_message_chunk", "assistant": "agent_message_chunk",
                            "thought": "agent_thought_chunk"}[kind], event.get("text", ""))
+                self.end_thought()
                 for name in event.get("pictures", []):
                     data, mime = self.ctl.image_file(str(self.ctl.dir / "images" / name))
                     self.update(sessionUpdate="user_message_chunk", content={"type": "image", "mimeType": mime,
