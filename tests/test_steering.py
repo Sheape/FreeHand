@@ -158,3 +158,82 @@ def test_image_messages_wait_whole_and_later_text_does_not_overtake_them(tmp_pat
     agent.queue_message("withdraw", [image])
     assert agent.unqueue("withdraw")  # an image was never handed to the live transport
     assert agent.take_pending() == []
+
+
+def user_texts(h):
+    return [i["content"][0]["text"] for i in transcript(h) if i.get("role") == "user"][1:]
+
+
+def test_a_later_message_does_not_overtake_one_sent_before_the_response_could_take_it(tmp_path):
+    srv = FakeResponsesWS([
+        {"output": [say("Half.")], "hold": True, "hold_s": 0.5, "continue": [call("bash", 1, command="echo hi")]},
+        [say("Done.")]])
+    try:
+        h, agent = steerable_agent(tmp_path, srv.url)
+        turns = []
+
+        def observe(kind, data):
+            if kind == "model_call" and not turns:
+                turns.append(1)
+                agent.queue_message("first")         # the queue was just emptied and the transport is not open yet
+
+        agent.observer = observe
+        run_and_steer(agent, srv, "start", "second")
+    finally:
+        srv.close()
+    assert user_texts(h) + agent.take_inbox() == ["first", "second"] and srv.steers == []
+
+
+def test_a_message_sent_during_the_handshake_steers_the_response_ahead_of_later_ones(tmp_path, monkeypatch):
+    from freehand.runtime import wsclient
+
+    srv = FakeResponsesWS([{"output": [say("Half.")], "hold": True, "steers": 2, "continue": [say("Steered.")]}])
+    try:
+        h, agent = steerable_agent(tmp_path, srv.url)
+        connect = wsclient.WebSocket
+
+        def slow_connect(*args, **kwargs):
+            agent.queue_message("first")
+            return connect(*args, **kwargs)
+
+        monkeypatch.setattr(agent.provider.send_ws.__globals__["_wsclient"](), "WebSocket", slow_connect)
+        status, reply = run_and_steer(agent, srv, "start", "second")
+    finally:
+        srv.close()
+    assert status == "replied" and reply.endswith("Steered.")
+    assert [s["input"] for s in srv.steers] == ["first", "second"]
+    assert user_texts(h) == ["first", "second"] and agent.take_inbox() == []
+
+
+def test_a_refused_steer_holds_back_the_messages_after_it(tmp_path):
+    srv = FakeResponsesWS([
+        {"output": [say("Half.")], "hold": True, "hold_s": 0.5, "steers": 2, "refuse_steers": 1,
+         "continue": [call("bash", 1, command="echo hi")]},
+        [say("Done.")]])
+    try:
+        h, agent = steerable_agent(tmp_path, srv.url)
+
+        def steer():
+            srv.holding.wait(10)
+            agent.queue_message("first")
+            agent.queue_message("second")
+
+        threading.Thread(target=steer, daemon=True).start()
+        agent.submit("start")
+    finally:
+        srv.close()
+    assert user_texts(h) + agent.take_inbox() == ["first", "second"]
+    assert [s["input"] for s in srv.steers] == ["first"]
+
+
+def test_only_a_message_the_running_response_has_cannot_be_taken_back(tmp_path):
+    h = make_session(tmp_path, "http://unused.invalid/v1")
+    agent = load_runtime(h).Agent(h)
+    agent.start()
+    agent.queue_message("waiting")
+    sent = []
+    agent._steer = lambda text: sent.append(text) or True
+    agent.queue_message("held back")
+    assert sent == [] and agent.unqueue("held back") and agent.unqueue("waiting")
+    agent.queue_message("live")
+    assert sent == ["live"] and not agent.unqueue("live")

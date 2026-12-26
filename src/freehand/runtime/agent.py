@@ -754,6 +754,7 @@ class Agent:
         self._resp: Any = None                         # the open model response, so cancel() can cut it
         self._abort: Callable[[], None] | None = None  # cuts the active network socket even before headers arrive
         self._steer: Any = None                        # while a steerable call runs: sends a message into it
+        self._handed = 0                               # how many messages at the head of the inbox it was given
         self.tools_gate: Any = None                    # an Event set once the files' snapshot is taken (see ui)
         self.steerable = False                         # set by an interface someone types into (see Responses)
         self._ws_off = False                           # the service refused WebSocket mode: HTTP for the session
@@ -851,11 +852,17 @@ class Agent:
     def queue_message(self, text: str, images: list[dict[str, Any]] | None = None, *, live: bool = True) -> None:
         """Keep a whole message for the next call. Only text-only messages use the live steering transport."""
         with self._inbox_lock:
+            # Do not let a later text steer overtake a message waiting for the next call: an image, or a text the
+            # running response was not given or refused.
+            waiting = len(self._inbox) > self._handed
             self._inbox.append((text, list(images or [])))
-            # Do not let a later text steer overtake an image waiting for the next call.
-            steer = self._steer if live and not any(parts for _, parts in self._inbox) else None
-        if steer is not None:
-            steer(text)
+            if live and not images and not waiting and self._steer is not None and self._steer(text):
+                self._handed += 1
+
+    def close_steer(self) -> None:
+        """The steerable call is over. What it did not take in waits for the next call, whoever was given it."""
+        with self._inbox_lock:
+            self._steer, self._handed = None, 0
 
     def steered(self, texts: list[str]) -> None:
         """Messages the running response took in mid-turn: out of the inbox, into the journal where they went in."""
@@ -871,9 +878,8 @@ class Agent:
         """Take back the latest matching message, unless the live transport may already have it."""
         with self._inbox_lock:
             for i in range(len(self._inbox) - 1, -1, -1):
-                queued, images = self._inbox[i]
-                if queued == text:
-                    if self._steer is not None and not images:
+                if self._inbox[i][0] == text:
+                    if i < self._handed:
                         return False
                     del self._inbox[i]
                     return True

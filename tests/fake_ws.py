@@ -2,7 +2,8 @@
 a list of output items, or {"output": [...], "hold": True, "continue": [...]} for a response that waits (up to a few
 seconds) for a `response.steer`, accepts it, ends, and is continued in a new response with the "continue" output (or
 not continued when "continue" is None, as the service does after a tool call). Set "drop_continuation" to True to
-close the connection just before the continuation completes."""
+close the connection just before the continuation completes. A held response takes "steers" messages (one by default),
+refuses the first "refuse_steers" of them, and stops waiting after "hold_s" seconds without one."""
 from __future__ import annotations
 
 import base64
@@ -116,16 +117,25 @@ class FakeResponsesWS:
                         send(events[-1])
                         continue
                     srv.holding.set()
-                    try:
-                        steer = inbox.get(timeout=10)
-                    except queue.Empty:
-                        steer = None
-                    if steer and steer.get("type") == "response.steer":
+                    accepted = False
+                    for n in range(spec.get("steers", 1)):
+                        try:
+                            steer = inbox.get(timeout=spec.get("hold_s", 10))
+                        except queue.Empty:
+                            break
+                        if not steer or steer.get("type") != "response.steer":
+                            break
                         srv.steers.append(steer)
-                        send({"type": "response.steer.accepted", "steer": {"id": "steer1",
-                                                                         "previous_response_id": steer.get("previous_response_id")}})
+                        if n < spec.get("refuse_steers", 0):
+                            send({"type": "response.steer.failed", "input": steer.get("input"),
+                                  "error": {"code": "response_not_found", "message": "refused"}})
+                            continue
+                        accepted = True
+                        send({"type": "response.steer.accepted", "steer": {
+                            "id": f"steer{len(srv.steers)}",
+                            "previous_response_id": steer.get("previous_response_id")}})
                     send(events[-1])
-                    if steer and spec.get("continue") is not None:
+                    if accepted and spec.get("continue") is not None:
                         k += 1
                         nxt = {"id": f"resp{k}", "status": "completed", "model": "fake", "output": spec["continue"],
                                "usage": {"input_tokens": 120, "output_tokens": 3}}

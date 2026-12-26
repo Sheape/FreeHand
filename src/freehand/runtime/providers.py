@@ -382,33 +382,45 @@ class Responses:
         of its inbox), and the last one's status and usage (the earlier ones are counted here). A response that ends
         in a tool call is not continued by the service: what was steered at it stays in the inbox for the next call."""
         ws_mod = _wsclient()
+        lock = threading.Lock()
+        state: dict[str, Any] = {"current": None, "unsent": [], "pending": [], "accepted": [], "open": True}
+
+        def refused() -> None:                        # with the lock held
+            """What was not taken waits in the inbox for the next call, and what came after it waits behind it."""
+            state["open"] = False
+            state["unsent"].clear()
+
+        def send_next() -> None:                      # with the lock held
+            """One at a time: a message already sent could be accepted after the one before it was refused."""
+            if state["current"] is None or state["pending"] or not state["unsent"]:
+                return
+            text = state["unsent"].pop(0)
+            try:
+                ws.send_json({"type": "response.steer", "previous_response_id": state["current"], "input": text})
+            except Exception:  # noqa: BLE001
+                refused()
+            else:
+                state["pending"].append(text)
+
+        def steer(text: str) -> bool:
+            with lock:
+                if state["open"]:                     # before the response has an id: sent as soon as it has one
+                    state["unsent"].append(text)
+                    send_next()
+                return bool(state["open"])
+
         with _SocketTracker(agent) as tracker:
             agent._last_transport = "websocket"
-            ws = ws_mod.WebSocket("ws" + url[len("http"):] if url.startswith("http") else url, headers,
-                                  timeout=response_timeout(agent), on_socket=tracker.track)
+            agent._steer = steer                      # before connecting: a message typed at once is not lost
+            try:
+                ws = ws_mod.WebSocket("ws" + url[len("http"):] if url.startswith("http") else url, headers,
+                                      timeout=response_timeout(agent), on_socket=tracker.track)
+            except BaseException:
+                agent.close_steer()
+                raise
             agent._response_started = True
             request = {k: v for k, v in body.items() if k not in ("stream", "background")}
             request["type"] = "response.create"
-            lock = threading.Lock()
-            state: dict[str, Any] = {"current": None, "pending": [], "accepted": [], "early": [], "open": True}
-
-            def send_steer(text: str) -> bool:        # with the lock held
-                try:
-                    ws.send_json({"type": "response.steer", "previous_response_id": state["current"], "input": text})
-                except Exception:  # noqa: BLE001  -- not steered: it waits in the inbox for the next call
-                    return False
-                state["pending"].append(text)
-                return True
-
-            def steer(text: str) -> bool:
-                with lock:
-                    if not state["open"]:
-                        return False
-                    if state["current"] is None:      # before the response has an id: sent as soon as it has one
-                        state["early"].append(text)
-                        return True
-                    return send_steer(text)
-
             output: list[dict[str, Any]] = []
             consumed: list[str] = []
             items: list[tuple[int, dict[str, Any]]] = []
@@ -417,7 +429,6 @@ class Responses:
             agent._resp = ws
             watch = _StallWatch(tracker, stall_timeout(agent))     # recv_json answers pings without returning
             try:
-                agent._steer = steer                          # before the request: a message typed at once is not lost
                 ws.send_json(request)
                 watch.start()
                 while True:
@@ -435,21 +446,26 @@ class Responses:
                     if kind == "response.steer.accepted":
                         with lock:
                             if state["pending"]:
-                                state["accepted"].append(state["pending"].pop(0))
+                                state["accepted"].append(((d.get("steer") or {}).get("id"), state["pending"].pop(0)))
+                            send_next()
                     elif kind == "response.steer.failed":
                         with lock:
-                            if state["pending"]:
+                            # With an id it was accepted before and could not be applied after all.
+                            sid = (d.get("steer") or {}).get("id")
+                            taken = [a for a in state["accepted"] if sid and a[0] == sid]
+                            if taken:
+                                state["accepted"].remove(taken[0])
+                            elif state["pending"]:
                                 state["pending"].pop(0)
+                            refused()
                     else:
                         if kind == "response.created":
                             with lock:
                                 accepted, state["accepted"] = state["accepted"], []
                                 state["current"] = (d.get("response") or {}).get("id")
-                                early, state["early"] = state["early"], []
-                                for text in early:
-                                    send_steer(text)
+                                send_next()
                             # Show the steer before its continuation, but keep it queued until the call succeeds.
-                            for text in accepted:
+                            for _, text in accepted:
                                 output.append(self.user([{"type": "input_text", "text": text}]))
                                 consumed.append(text)
                                 agent.observe("steering", text=text)
@@ -482,7 +498,7 @@ class Responses:
                 watch.stop()
                 with lock:
                     state["open"] = False
-                agent._steer = None
+                agent.close_steer()
                 agent._resp = None
                 ws.close()
         result = dict(last or {})
