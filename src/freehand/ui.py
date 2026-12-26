@@ -1513,7 +1513,7 @@ class Interactive:
             with self.queue_lock:
                 queued_before = len(self.queued)
             prefill_before = self.prefill
-            self.handle(draft)
+            self.handle(draft, live=False)      # the replacement turn alone should receive the draft
             with self.queue_lock:
                 queued_draft = len(self.queued) > queued_before
             if not queued_draft and self.prefill != prefill_before:
@@ -1521,7 +1521,7 @@ class Interactive:
                 self.prefill = prefill_before
                 draft_returned = True
         with self.queue_lock:
-            if not self.queued:
+            if len(self.queued) <= self.renderer.steers_shown:
                 self.flash("Nothing to send")
                 return False
             self.send_now_requested = True
@@ -1818,7 +1818,7 @@ class Interactive:
             labels.append(f"{short_path(path)} · {size_text(len(data))}")
         return text, images, labels, problems
 
-    def handle(self, text: str) -> str | None:
+    def handle(self, text: str, *, live: bool = True) -> str | None:
         stripped = text.strip()
         literal = bool(text[:1].isspace())
         if not literal and stripped.startswith("!"):
@@ -1871,7 +1871,7 @@ class Interactive:
                     return None
                 self.queued.append(text)
                 self.sent_as[text] = model_text
-                self.agent.queue_message(model_text)
+                self.agent.queue_message(model_text, live=live)
                 return None
         self.renderer.user(stripped, labels)
         for note in problems:
@@ -1956,6 +1956,7 @@ class Interactive:
                             if leftovers:
                                 self.queued.clear()
                         if send_now_finished:
+                            self.stopping = False
                             self.agent.reset_cancel()             # the turn already ended: the late cancel is spent
                         message = "\n\n".join(leftovers) if leftovers else None
                         if message:
@@ -1964,6 +1965,7 @@ class Interactive:
                     with self.queue_lock:
                         send_now = self.send_now_requested
                         if send_now:
+                            self.stopping = False
                             pending = self.agent.take_inbox()
                             queued = list(self.queued)
                             self.queued.clear()

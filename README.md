@@ -17,6 +17,14 @@
 
 # Freehand
 
+> **Terminal steering fork** · This branch backports [#373](https://github.com/microsoft/FreeHand/pull/373)
+> and [#805](https://github.com/microsoft/FreeHand/pull/805) to `9f33bc6`. Run it from this checkout with
+> `uv run freehand`. The upstream install commands below install Microsoft's build.
+>
+> Press **Enter** to steer normally. For an urgent correction, type it and press **Ctrl-X then Ctrl-S**.
+> If the message is already waiting, press **Enter** again on an empty input. Both shortcuts stop the active
+> turn and start a new one. A running command can be interrupted after it has already changed files.
+
 <!-- agentopt-series-line:start -->
 > 🧭 **Freehand is part of the AgentOpt series**, which covers each part of an agent system: [SkillLens](https://microsoft.github.io/SkillLens/) · [SkillOpt](https://microsoft.github.io/SkillOpt/) · [Resource2Skill](https://microsoft.github.io/Resource2Skill/) · [EnvOpt](https://microsoft.github.io/EnvOpt/) · [EvalOpt](https://microsoft.github.io/EvalOpt/) · **Freehand**. See the [AgentOpt series page](https://microsoft.github.io/SkillOpt/agentopt/).
 <!-- agentopt-series-line:end -->

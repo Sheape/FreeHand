@@ -148,3 +148,39 @@ def test_send_now_when_idle_or_with_nothing_waiting_returns_false(tmp_path):
     assert not app.busy and app.worker is None
     app.busy = True
     assert app.send_now("") is False
+
+
+def test_send_now_keeps_a_new_draft_off_the_stream_being_cancelled(tmp_path):
+    srv = FakeResponses([[say("First reply. " * 30)], [say("Now.")]], stream_delay=0.05)
+    try:
+        session.save_setting("api_base", srv.url)
+        drv = Driver(session.create(tmp_path, interactive=True), tmp_path)
+        drv.send("write a long reply\r")
+        wait_until(lambda: "First reply." in drv.out, what="the streamed reply")
+        # Spy on the live delivery hook while the replacement request uses the scripted HTTP server.
+        live, stopping = [], []
+        drv.app.agent._steer = live.append
+        original_send = drv.app.send
+
+        def observe_restart(text, images=None):
+            stopping.append(drv.app.stopping)
+            return original_send(text, images)
+
+        drv.app.send = observe_restart
+        drv.send("new direction\x18\x13")
+        assert_sent_now(drv, srv, "new direction")
+        drv.quit()
+        assert live == []
+        assert stopping == [False]
+    finally:
+        srv.close()
+
+
+def test_empty_send_now_ignores_a_steer_already_shown_in_a_continuation(tmp_path):
+    app = ui.Interactive(session.create(tmp_path, interactive=True), tmp_path, pt_output=DummyOutput(),
+                         console=Console(file=io.StringIO(), width=100))
+    app.busy = True
+    app.handle("already accepted")
+    app.observe("steering", {"text": "already accepted"})
+    assert not app.send_now("")
+    assert not app.stopping
